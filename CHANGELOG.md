@@ -21,6 +21,8 @@ To know more about breaking changes, see the [Migration Guide][].
 - Fix failed cache writes leaving incomplete files that were later treated as valid cache entries (#1432).
 - Fix Darwin `onlyLocal` reads falling through to PhotoKit and waiting on iCloud;
   local thumbnails and files now use a direct local-resource fast path.
+- Fix slow Darwin `onlyLocal` album listing by avoiding full-library resource
+  scans when only the first local page or album presence is needed.
 - Fix Android save/copy operations leaving visible incomplete MediaStore items when the write fails (#1434).
 - Fix Android thumbnail requests not deterministically releasing Glide resources (#1436).
 - Fix Android path-based saves leaking file descriptors by not closing inspection streams (#1438).

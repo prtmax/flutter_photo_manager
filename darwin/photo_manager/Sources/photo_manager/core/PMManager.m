@@ -69,6 +69,7 @@ static NSString *PMResourceTypeName(PHAssetResourceType type) {
     // Serial queue that serializes all requestIdMap mutations/reads.
     dispatch_queue_t _requestIdQueue;
     dispatch_queue_t _imageFileProcessingQueue;
+    NSCache<NSString *, NSNumber *> *_localAvailabilityCache;
 }
 
 - (instancetype)init {
@@ -84,6 +85,8 @@ static NSString *PMResourceTypeName(PHAssetResourceType type) {
             "com.fluttercandies.photo_manager.imageFileProcessingQueue",
             DISPATCH_QUEUE_SERIAL
         );
+        _localAvailabilityCache = [NSCache new];
+        _localAvailabilityCache.countLimit = 4096;
     }
     return self;
 }
@@ -100,13 +103,20 @@ static NSString *PMResourceTypeName(PHAssetResourceType type) {
 }
 
 - (BOOL)isAssetLocallyAvailableForFilter:(PHAsset *)asset {
+    NSString *cacheKey = asset.localIdentifier;
+    NSNumber *cachedValue = [_localAvailabilityCache objectForKey:cacheKey];
+    if (cachedValue) {
+        return cachedValue.boolValue;
+    }
     NSArray<PHAssetResource *> *resources = [asset candidateResourcesForFetch:YES
                                                                       livePhoto:NO];
     if (resources.count == 0) {
+        [_localAvailabilityCache setObject:@NO forKey:cacheKey];
         return NO;
     }
     for (PHAssetResource *resource in resources) {
         if ([self isResourceLocallyAvailable:resource]) {
+            [_localAvailabilityCache setObject:@YES forKey:cacheKey];
             return YES;
         }
     }
@@ -127,9 +137,11 @@ static NSString *PMResourceTypeName(PHAssetResourceType type) {
                                                 manager:fileManager];
         if ([fileManager fileExistsAtPath:originPath] ||
             [fileManager fileExistsAtPath:filePath]) {
+            [_localAvailabilityCache setObject:@YES forKey:cacheKey];
             return YES;
         }
     }
+    [_localAvailabilityCache setObject:@NO forKey:cacheKey];
     return NO;
 }
 
@@ -331,8 +343,22 @@ static NSString *PMResourceTypeName(PHAssetResourceType type) {
 - (NSArray<PMAssetEntity *> *)getAssetsWithType:(int)type option:(NSObject<PMBaseFilter> *)option start:(int)start end:(int)end {
     PHFetchOptions *options = [self getAssetOptions:type filterOption:option];
     PHFetchResult<PHAsset *> *result = [PHAsset fetchAssetsWithOptions:options];
-    NSArray<PHAsset *> *assets = [self assetsFromFetchResult:result
-                                                   onlyLocal:option.onlyLocal];
+    NSArray<PHAsset *> *assets;
+    if (option.onlyLocal && options.sortDescriptors.count > 0) {
+        NSMutableArray<PHAsset *> *localAssets = [NSMutableArray array];
+        NSUInteger requiredCount = (NSUInteger)MAX(end, 0);
+        for (PHAsset *asset in result) {
+            if ([self isAssetLocallyAvailableForFilter:asset]) {
+                [localAssets addObject:asset];
+                if (localAssets.count >= requiredCount) {
+                    break;
+                }
+            }
+        }
+        assets = localAssets;
+    } else {
+        assets = [self assetsFromFetchResult:result onlyLocal:option.onlyLocal];
+    }
     
     NSUInteger endOffset = end;
     if (endOffset > assets.count) {
@@ -444,7 +470,22 @@ static NSString *PMResourceTypeName(PHAssetResourceType type) {
         PMAssetPathEntity *entity = [PMAssetPathEntity entityWithId:localIdentifier name:localizedTitle assetCollection:assetCollection];
         entity.isAll = assetCollection.assetCollectionSubtype == PHAssetCollectionSubtypeSmartAlbumUserLibrary;
         
-        if (containsModified || onlyLocal) {
+        if (onlyLocal && !containsModified) {
+            // The path list only needs to know whether an album is non-empty.
+            // Counting every local resource here makes opening the album list
+            // scale with the entire photo library and can be delayed by iCloud
+            // metadata resolution. Use NSIntegerMax as an "exists" marker;
+            // the Dart assetCountAsync API still computes the exact count.
+            PHFetchResult<PHAsset *> *fetchResult = [PHAsset fetchAssetsInAssetCollection:assetCollection options:options];
+            BOOL hasLocalAsset = NO;
+            for (PHAsset *asset in fetchResult) {
+                if ([self isAssetLocallyAvailableForFilter:asset]) {
+                    hasLocalAsset = YES;
+                    break;
+                }
+            }
+            entity.assetCount = hasLocalAsset ? NSIntegerMax : 0;
+        } else if (containsModified || onlyLocal) {
             PHFetchResult<PHAsset *> *fetchResult = [PHAsset fetchAssetsInAssetCollection:assetCollection options:options];
             NSArray<PHAsset *> *assets = [self assetsFromFetchResult:fetchResult
                                                            onlyLocal:onlyLocal];
@@ -486,8 +527,40 @@ static NSString *PMResourceTypeName(PHAssetResourceType type) {
     NSArray<NSSortDescriptor *> *sortDescriptors = assetOptions.sortDescriptors;
     PHFetchResult<PHAsset *> *assetFetchResult = [PHAsset fetchAssetsInAssetCollection:collection
                                                                                  options:assetOptions];
-    NSArray<PHAsset *> *assetArray = [self assetsFromFetchResult:assetFetchResult
-                                                      onlyLocal:filterOption.onlyLocal];
+    NSArray<PHAsset *> *assetArray;
+    BOOL assetArrayIsOrderedForOutput = NO;
+    if (filterOption.onlyLocal) {
+        // Stop after collecting the requested page instead of resolving every
+        // asset in the album. Resource resolution can be slow when iCloud is
+        // unavailable. With no sort descriptor the legacy output reverses the
+        // fetch result, so scan backwards and keep that order here.
+        NSUInteger requiredCount = (page + 1) * size;
+        NSMutableArray<PHAsset *> *localAssets = [NSMutableArray array];
+        if (sortDescriptors.count > 0) {
+            for (PHAsset *asset in assetFetchResult) {
+                if ([self isAssetLocallyAvailableForFilter:asset]) {
+                    [localAssets addObject:asset];
+                    if (localAssets.count >= requiredCount) {
+                        break;
+                    }
+                }
+            }
+        } else if (requiredCount > 0) {
+            for (NSInteger index = (NSInteger)assetFetchResult.count - 1;
+                 index >= 0 && localAssets.count < requiredCount;
+                 index--) {
+                PHAsset *asset = assetFetchResult[(NSUInteger)index];
+                if ([self isAssetLocallyAvailableForFilter:asset]) {
+                    [localAssets addObject:asset];
+                }
+            }
+        }
+        assetArray = localAssets;
+        assetArrayIsOrderedForOutput = YES;
+    } else {
+        assetArray = [self assetsFromFetchResult:assetFetchResult
+                                       onlyLocal:filterOption.onlyLocal];
+    }
     
     if (assetArray.count == 0) {
         return result;
@@ -506,7 +579,8 @@ static NSString *PMResourceTypeName(PHAssetResourceType type) {
     
     for (NSUInteger i = startIndex; i <= endIndex; i++) {
         NSUInteger index = i;
-        if (sortDescriptors == nil || sortDescriptors.count == 0) {
+        if (!assetArrayIsOrderedForOutput &&
+            (sortDescriptors == nil || sortDescriptors.count == 0)) {
             index = count - i - 1;
         }
         PHAsset *asset = assetArray[index];
@@ -541,8 +615,37 @@ static NSString *PMResourceTypeName(PHAssetResourceType type) {
     NSArray<NSSortDescriptor *> *sortDescriptors = assetOptions.sortDescriptors;
     PHFetchResult<PHAsset *> *assetFetchResult = [PHAsset fetchAssetsInAssetCollection:collection
                                                                                  options:assetOptions];
-    NSArray<PHAsset *> *assetArray = [self assetsFromFetchResult:assetFetchResult
-                                                      onlyLocal:filterOption.onlyLocal];
+    NSArray<PHAsset *> *assetArray;
+    BOOL assetArrayIsOrderedForOutput = NO;
+    if (filterOption.onlyLocal) {
+        // As with the paged API, stop once the requested range is available.
+        NSMutableArray<PHAsset *> *localAssets = [NSMutableArray array];
+        NSUInteger requiredCount = end;
+        if (sortDescriptors.count > 0) {
+            for (PHAsset *asset in assetFetchResult) {
+                if ([self isAssetLocallyAvailableForFilter:asset]) {
+                    [localAssets addObject:asset];
+                    if (localAssets.count >= requiredCount) {
+                        break;
+                    }
+                }
+            }
+        } else if (requiredCount > 0) {
+            for (NSInteger index = (NSInteger)assetFetchResult.count - 1;
+                 index >= 0 && localAssets.count < requiredCount;
+                 index--) {
+                PHAsset *asset = assetFetchResult[(NSUInteger)index];
+                if ([self isAssetLocallyAvailableForFilter:asset]) {
+                    [localAssets addObject:asset];
+                }
+            }
+        }
+        assetArray = localAssets;
+        assetArrayIsOrderedForOutput = YES;
+    } else {
+        assetArray = [self assetsFromFetchResult:assetFetchResult
+                                       onlyLocal:filterOption.onlyLocal];
+    }
     
     if (assetArray.count == 0) {
         return result;
@@ -558,7 +661,8 @@ static NSString *PMResourceTypeName(PHAssetResourceType type) {
     
     for (NSUInteger i = startIndex; i <= endIndex; i++) {
         NSUInteger index = i;
-        if (sortDescriptors == nil || sortDescriptors.count == 0) {
+        if (!assetArrayIsOrderedForOutput &&
+            (sortDescriptors == nil || sortDescriptors.count == 0)) {
             index = count - i - 1;
         }
         PHAsset *asset = assetArray[index];
@@ -645,6 +749,7 @@ static NSString *PMResourceTypeName(PHAssetResourceType type) {
 
 - (void)clearCache {
     [cacheContainer clearCache];
+    [_localAvailabilityCache removeAllObjects];
 }
 
 - (void)getThumbWithId:(NSString *)assetId
@@ -3702,6 +3807,7 @@ static NSString *PMResourceTypeName(PHAssetResourceType type) {
 }
 
 - (void)clearFileCache {
+    [_localAvailabilityCache removeAllObjects];
     NSString *imagePath = [self getCachePath:PM_IMAGE_CACHE_PATH];
     NSString *videoPath = [self getCachePath:PM_VIDEO_CACHE_PATH];
     NSString *fullFilePath = [self getCachePath:PM_FULL_IMAGE_CACHE_PATH];
